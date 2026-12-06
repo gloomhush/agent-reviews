@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { getBranchContext, getDefaultRepository, parseRemote, discoverPullRequest } = require("../lib/pr-discovery");
+const { getBranchContext, getDefaultRepository, parseRemote, discoverPullRequest, findPullRequestRepository } = require("../lib/pr-discovery");
 const { findPRForBranch } = require("../lib/comments");
 const fork = { owner: "contributor", repo: "project" };
 const upstream = { owner: "organisation", repo: "project" };
@@ -153,5 +153,14 @@ describe("fork-aware lookup", () => {
   it("supports same-repository PRs and returns null when none match", async () => {
     expect((await discoverPullRequest(context, fork, "token", async () => response([pr]))).repoInfo).toEqual(fork);
     expect(await discoverPullRequest(context, fork, "token", async () => response([]))).toBeNull();
+  });
+  it("finds an explicit PR in a fork's parent repository", async () => {
+    const parent = response({ parent: { owner: { login: "organisation" }, name: "project" } });
+    const inParent = async (url) => url.endsWith("/repos/contributor/project") ? parent
+      : url.endsWith("/repos/organisation/project/pulls/123") ? response({ number: 123 }) : response({}, 404);
+    expect(await findPullRequestRepository(fork, 123, "token", inParent)).toEqual(upstream);
+    const inBoth = async (url) => url.endsWith("/repos/contributor/project") ? parent : response({ number: 123 });
+    await expect(findPullRequestRepository(fork, 123, "token", inBoth)).rejects.toThrow("Use GH_REPO");
+    expect(await findPullRequestRepository(upstream, 123, "token", async () => response({}, 404))).toEqual(upstream);
   });
 });

@@ -178,10 +178,17 @@ describe("isBot", () => {
 
   it("detects Copilot", () => {
     expect(isBot("Copilot")).toBe(true);
+    expect(isBot("copilot")).toBe(true);
   });
 
-  it("detects usernames containing bot", () => {
-    expect(isBot("my-custom-bot")).toBe(true);
+  it("detects accounts the API marks as Bot", () => {
+    expect(isBot("my-custom-reviewer", "Bot")).toBe(true);
+  });
+
+  it("does not treat human logins containing bot as bots", () => {
+    expect(isBot("abbott", "User")).toBe(false);
+    expect(isBot("talbot")).toBe(false);
+    expect(isBot("botanist")).toBe(false);
   });
 
   it("detects github-actions", () => {
@@ -568,6 +575,22 @@ describe("processComments", () => {
     expect(result[0].isBot).toBe(true);
   });
 
+  it("uses the API user type and keeps the author association", () => {
+    const data = {
+      reviewComments: [
+        makeReviewComment({ id: 1, user: { login: "review-app", type: "Bot" }, author_association: "NONE", body: "Finding" }),
+        makeReviewComment({ id: 2, user: { login: "abbott", type: "User" }, author_association: "MEMBER", body: "Nit" }),
+      ],
+      issueComments: [],
+      reviews: [],
+    };
+
+    const result = processComments(data);
+    const byId = new Map(result.map((c) => [c.id, c]));
+    expect(byId.get(1)).toMatchObject({ isBot: true, authorAssociation: "NONE" });
+    expect(byId.get(2)).toMatchObject({ isBot: false, authorAssociation: "MEMBER" });
+  });
+
   it("sorts comments newest first", () => {
     const data = {
       reviewComments: [
@@ -902,7 +925,7 @@ describe("GITHUB_API_URL override", () => {
     expect(calls[1]).toBe("https://gh.example.test/api/graphql");
   });
 
-  it("replyToComment skips when target is not a review thread (404)", async () => {
+  it("replyToComment skips when target is a PR-level issue comment (404)", async () => {
     delete process.env.GITHUB_API_URL;
     vi.resetModules();
     const { replyToComment } = await import("../lib/comments.js");
@@ -914,15 +937,51 @@ describe("GITHUB_API_URL override", () => {
       999,
       "won't fix",
       "tok",
-      async () => ({
-        ok: false,
-        status: 404,
-        text: async () => "Not Found",
-      })
+      async (url) => url.endsWith("/issues/comments/999")
+        ? { ok: true, status: 200, json: async () => ({ id: 999, issue_url: "https://api.github.com/repos/o/r/issues/42" }) }
+        : { ok: false, status: 404, text: async () => "Not Found" }
     );
 
     expect(result.skipped).toBe(true);
     expect(result.reason).toMatch(/not part of a review thread/);
+  });
+
+  it("replyToComment skips when target is a review summary (404)", async () => {
+    delete process.env.GITHUB_API_URL;
+    vi.resetModules();
+    const { replyToComment } = await import("../lib/comments.js");
+
+    const result = await replyToComment(
+      "o",
+      "r",
+      42,
+      999,
+      "won't fix",
+      "tok",
+      async (url) => url.endsWith("/pulls/42/reviews/999")
+        ? { ok: true, status: 200, json: async () => ({ id: 999 }) }
+        : { ok: false, status: 404, text: async () => "Not Found" }
+    );
+
+    expect(result.skipped).toBe(true);
+  });
+
+  it("replyToComment throws when the comment is not found in the PR (404)", async () => {
+    delete process.env.GITHUB_API_URL;
+    vi.resetModules();
+    const { replyToComment } = await import("../lib/comments.js");
+
+    const notFound = async () => ({ ok: false, status: 404, text: async () => "Not Found" });
+    await expect(
+      replyToComment("o", "r", 42, 999, "msg", "tok", notFound)
+    ).rejects.toThrow(/Comment 999 not found in o\/r#42/);
+
+    const otherPr = async (url) => url.endsWith("/issues/comments/999")
+      ? { ok: true, status: 200, json: async () => ({ id: 999, issue_url: "https://api.github.com/repos/o/r/issues/7" }) }
+      : notFound();
+    await expect(
+      replyToComment("o", "r", 42, 999, "msg", "tok", otherPr)
+    ).rejects.toThrow(/not found/);
   });
 
   it("replyToComment throws on non-404 errors", async () => {

@@ -24,7 +24,7 @@
  */
 
 const fs = require("node:fs");
-const { getBranchContext, discoverPullRequest } = require("../lib/pr-discovery");
+const { getBranchContext, discoverPullRequest, findPullRequestRepository } = require("../lib/pr-discovery");
 
 const {
   getProxyFetch,
@@ -339,13 +339,7 @@ async function watchForComments(context, options) {
   );
 
   // Initial fetch to populate seen IDs
-  const initialData = await fetchPRComments(
-    owner,
-    repo,
-    prNumber,
-    token,
-    proxyFetch
-  );
+  const initialData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
   const initialProcessed = processComments(initialData);
   const initialFiltered = filterComments(initialProcessed, options);
 
@@ -370,13 +364,7 @@ async function watchForComments(context, options) {
     await sleep(options.watchInterval);
     pollCount++;
 
-    const rawData = await fetchPRComments(
-      owner,
-      repo,
-      prNumber,
-      token,
-      proxyFetch
-    );
+    const rawData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
     const processed = processComments(rawData);
     const filtered = filterComments(processed, options);
 
@@ -401,13 +389,7 @@ async function watchForComments(context, options) {
       await sleep(5);
 
       // Re-fetch to catch any comments posted during the grace period
-      const graceData = await fetchPRComments(
-        owner,
-        repo,
-        prNumber,
-        token,
-        proxyFetch
-      );
+      const graceData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
       const graceProcessed = processComments(graceData);
       const graceFiltered = filterComments(graceProcessed, options);
       const lateComments = graceFiltered.filter((c) => !seenIds.has(c.id));
@@ -538,6 +520,9 @@ async function main() {
       `${colors.red}Error: Could not determine repository from git remote${colors.reset}`
     );
     process.exit(1);
+  }
+  if (options.prNumber && !process.env.GH_REPO) {
+    repoInfo = await retrying(() => findPullRequestRepository(repoInfo, options.prNumber, token, proxyFetch));
   }
 
   // Find PR

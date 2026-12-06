@@ -3,6 +3,7 @@ import {
   parseHeaderMap,
   parseLastHeaderBlock,
   getGitHubToken,
+  parseEnvToken,
   getRepoInfo,
 } from "../lib/github.js";
 
@@ -152,6 +153,28 @@ describe("getGitHubToken", () => {
   it("returns GITHUB_TOKEN when set", () => {
     process.env.GITHUB_TOKEN = "test-token";
     expect(getGitHubToken()).toBe("test-token");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseEnvToken (.env.local)
+// ---------------------------------------------------------------------------
+
+describe("parseEnvToken", () => {
+  it("reads a token from CRLF files without the carriage return", () => {
+    expect(parseEnvToken("OTHER=1\r\nGITHUB_TOKEN=ghp_abc123\r\n")).toBe("ghp_abc123");
+  });
+
+  it("accepts quotes, export and spaces around the value", () => {
+    expect(parseEnvToken('GITHUB_TOKEN="ghp_quoted"\n')).toBe("ghp_quoted");
+    expect(parseEnvToken("export GITHUB_TOKEN='ghp_export'\n")).toBe("ghp_export");
+    expect(parseEnvToken("GITHUB_TOKEN = ghp_spaced \n")).toBe("ghp_spaced");
+  });
+
+  it("returns null when the token is missing or empty", () => {
+    expect(parseEnvToken("GH_TOKEN=abc\n")).toBe(null);
+    expect(parseEnvToken("GITHUB_TOKEN=\n")).toBe(null);
+    expect(parseEnvToken("MY_GITHUB_TOKEN=abc\n")).toBe(null);
   });
 });
 
