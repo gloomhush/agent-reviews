@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   cleanBody,
   isBot,
@@ -794,6 +794,8 @@ describe("filterComments", () => {
 // ---------------------------------------------------------------------------
 
 describe("GITHUB_API_URL override", () => {
+  beforeEach(() => vi.stubEnv("GITHUB_GRAPHQL_URL", undefined));
+  afterEach(() => vi.unstubAllEnvs());
   afterEach(() => {
     delete process.env.GITHUB_API_URL;
     vi.resetModules();
