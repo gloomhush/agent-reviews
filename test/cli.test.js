@@ -51,7 +51,7 @@ describe('reply body files', () => {
     const result = spawnSync(process.execPath, ['bin/agent-reviews.js', ...args], {
       encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: '', GH_TOKEN: '', PATH: '' },
     });
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(5);
     expect(result.stderr).toContain(message);
     expect(result.stderr).not.toContain('GitHub token');
     expect(result.stdout).toBe('');
@@ -77,7 +77,7 @@ describe("strict argument parsing", () => {
     const result = spawnSync(process.execPath, ["bin/agent-reviews.js", ...args], {
       encoding: "utf8", env: { ...process.env, GITHUB_TOKEN: "", GH_TOKEN: "", PATH: "" },
     });
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(5);
     expect(result.stderr).toContain("Error:");
     expect(result.stderr).not.toContain("GitHub token");
     expect(result.stdout).toBe("");
@@ -97,4 +97,20 @@ describe("strict argument parsing", () => {
     prepareReply(options);
     expect(options).toMatchObject({ replyTo: "123", replyMessage: "Fixed", prNumber: 42, json: true });
   });
+});
+
+it("strips byte order marks while preserving reply text from Windows PowerShell", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reply-bom-"));
+  const file = join(dir, "body.md");
+  const body = "Fixed caf\u00e9\r\n";
+  try {
+    for (const encoding of ["utf8", "utf16le"]) {
+      writeFileSync(file, "\uFEFF" + body, encoding);
+      const options = parseArgs(["--reply", "123", "--body-file", file]);
+      prepareReply(options);
+      expect(options.replyMessage).toBe(body);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

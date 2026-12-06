@@ -36,7 +36,7 @@ Works with any agent that supports [Agent Skills](https://agentskills.io) (Claud
 npx skills add pbakaus/agent-reviews@resolve-agent-reviews
 ```
 
-Replace `resolve-agent-reviews` with whichever skill you want. Skills use `npx agent-reviews` at runtime, so the CLI is fetched automatically.
+Replace `resolve-agent-reviews` with whichever skill you want. Skills use `npx agent-reviews@<version>` at runtime, pinned to the release the skill ships with, so the CLI is fetched automatically. Their `allowed-tools` grant only that pinned CLI and `git commit -m`.
 
 > You can also use both: install the CLI globally for direct terminal use, and a skill for the agent workflow.
 
@@ -50,7 +50,7 @@ For cloud/remote environments or HTTPS proxy setups, set `GITHUB_TOKEN` or `GH_T
 
 1. `GITHUB_TOKEN` environment variable
 2. `GH_TOKEN` environment variable
-3. `.env.local` in the repo root
+3. `GITHUB_TOKEN` in `.env.local` in the repo root (`export`, quotes, CRLF line endings and trailing `#` comments are accepted)
 4. `gh auth token` (GitHub CLI)
 
 ### Fork pull requests
@@ -105,16 +105,16 @@ agent-reviews --wait-checks --bots-only --expect "Greptile Review"
 agent-reviews --pr 42
 ```
 
-Unknown options, unexpected arguments, and invalid numeric values fail before authentication or network requests. To pass an inline reply starting with a dash, put options first and use `agent-reviews --reply 12345 -- "- Fixed the issue"`. Everything after `--` is literal text.
+Unknown options, unexpected arguments, and invalid numeric values fail before authentication or network requests. Any command that fails exits with code 5, so it never reads as one of the `--wait-checks` outcomes below. To pass an inline reply starting with a dash, put options first and use `agent-reviews --reply 12345 -- "- Fixed the issue"`. Everything after `--` is literal text.
 
 ### Options
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--unresolved` | `-u` | Only unresolved/pending comments |
-| `--unanswered` | `-a` | Only comments without any replies |
+| `--unresolved` | `-u` | Only unresolved comments, using GitHub thread state for inline reviews |
+| `--unanswered` | `-a` | Only comments without replies, excluding resolved inline threads |
 | `--reply <id> "msg"` | `-r` | Reply to a comment |
-| `--body-file <path>` | | Read reply text from a UTF-8 file instead of a positional message |
+| `--body-file <path>` | | Read reply text from a UTF-8 or BOM-marked UTF-16LE file |
 | `--resolve` | | Resolve the review thread after replying (use with `--reply`) |
 | `--detail <id>` | `-d` | Full detail for a comment |
 | `--pr <number>` | `-p` | Target a specific PR |
@@ -148,6 +148,9 @@ The skills automate the full PR review resolution workflow:
 - **True positives / actionable feedback** get fixed and replied with `Fixed in {commit}`
 - **False positives** get replied with `Won't fix: {reason}`
 - **Uncertain findings** prompt the user for guidance
+- **Replies** are always posted with `--body-file`, so review text quoted in a reply never passes through the shell
+- **Comments from outside collaborators** (`Association: NONE`, `FIRST_TIMER` or `FIRST_TIME_CONTRIBUTOR`) are confirmed with the user before acting on them
+- **Exit code 5** (the CLI itself failed) stops the loop instead of retrying it
 - All fixes are batched into a single commit before polling begins
 - The bot and combined skills loop until every check on the head commit has passed and no comment waits; the human-review skill watches until reviewers go quiet
 
@@ -189,6 +192,8 @@ Each comment displays its reply status:
 | `replied` | A human has replied |
 | `bot replied` | Only bots have replied |
 
+Expanded and `--detail` output also print the author's association with the repository (`Association: OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER` or `NONE`); JSON output has it as `authorAssociation`. A comment counts as a bot's when the API marks its author as a `Bot`, its login ends in `[bot]`, or the login is a known review bot.
+
 ### Waiting for checks
 
 `--wait-checks` polls the PR's head commit until every check run and commit status has finished, then prints one line with the outcome, the failed checks with links, any expected check that never reported, and the unanswered comments (with the usual filters). It follows new pushes to the PR, stops at once when the PR conflicts with its base branch (no CI runs then), and waits 30 seconds after the last check finishes for reviewers that register late. Name a reviewer with `--expect` when it registers much later, for example only after a preview deploys; expected checks are not waited for on drafts.
@@ -200,6 +205,7 @@ Each comment displays its reply status:
 | 2 | The PR conflicts with its base branch |
 | 3 | Timed out with checks still running |
 | 4 | No check registered on the commit |
+| 5 | The CLI itself failed (bad arguments, no token, or an API or network error that retries did not clear) |
 
 Summary comments from review bots (Greptile, Copilot, CodeRabbit and others) are not counted as findings. PR-level comments (issue comments, review bodies) are listed but never change the exit code, since they have no thread to reply in and would otherwise hold every run at 1.
 
@@ -207,7 +213,7 @@ Summary comments from review bots (Greptile, Copilot, CodeRabbit and others) are
 
 Polls the GitHub API at a configurable interval and reports new comments as they appear. Outputs both formatted text and JSON for AI agent consumption. Exits automatically after a configurable inactivity timeout (default: 10 minutes).
 
-Reply files preserve Markdown and newlines exactly. For multiline or complex replies, write the text to a file and pass `--body-file body.md` to avoid shell quoting and command substitution. Both absolute and relative paths are supported; relative paths are resolved from the current directory. Prefer uniquely named temporary files outside the repository so later commits cannot accidentally include reply text. Use either a positional message or `--body-file`, not both; empty or whitespace-only replies are rejected. The flag works with `--resolve` and `--json`.
+Reply files preserve Markdown and newlines. UTF-8 and BOM-marked UTF-16LE files from Windows PowerShell 5.1 are supported. On Windows, redirected JSON escapes non-ASCII characters so PowerShell can parse it without changing the comment text. For multiline or complex replies, write the text to a file and pass `--body-file body.md` to avoid shell quoting and command substitution. Both absolute and relative paths are supported; relative paths are resolved from the current directory. Prefer uniquely named temporary files outside the repository so later commits cannot accidentally include reply text. Use either a positional message or `--body-file`, not both; empty or whitespace-only replies are rejected. The flag works with `--resolve` and `--json`.
 
 ## Changelog
 
@@ -230,6 +236,8 @@ Reply files preserve Markdown and newlines exactly. For multiline or complex rep
 - Exclude selected authors from listing and watching with repeatable `--ignore-author`.
 - Reduce duplicate replies with fresh reply checks and watcher-startup reconciliation in all three skills.
 - Update development dependencies to Vitest 5 and refresh website dependencies and audit fixes.
+
+Run `npm run generate-skills` after editing the shared template, its variants, or the package version. Run `npm run check-skills` and `npm run typecheck` to check the generated files and runtime JavaScript locally.
 
 Development tests now require Node.js 22.12+, 24, or 26+ as supported by Vitest 5. CLI runtime support remains Node.js 18+.
 

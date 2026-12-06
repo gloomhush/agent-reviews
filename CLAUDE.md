@@ -28,7 +28,7 @@ skills/resolve-human-reviews/    Skill: human reviews only
 
 - **No em dashes**. Use commas, periods, or parentheses instead.
 - **Node.js CommonJS** throughout (no ESM).
-- **Version in three places**: `package.json`, `.claude-plugin/plugin.json`, `skills/*/SKILL.md` frontmatter.
+- **Version in three places**: `package.json`, `.claude-plugin/plugin.json`, `skills/*/SKILL.md` (frontmatter `version`, and the pinned `agent-reviews@<version>` in `allowed-tools` and every command).
 - Skills use `npx agent-reviews` (no bundled scripts).
 - Keep CLI output minimal. No status messages, only results.
 - **Changelog**: when shipping a new version, add an entry to both `README.md` (under `## Changelog`) and `website/src/lib/components/Changelog.svelte` (new `changelog-entry` div at the top of the list). Keep entries concise, one `<li>` per feature/fix.
