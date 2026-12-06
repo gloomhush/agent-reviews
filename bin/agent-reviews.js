@@ -24,12 +24,15 @@
  */
 
 const fs = require("node:fs");
+const { applyProjectConfig, LOGIN } = require("../lib/config");
+const { formatMarkdownReport, formatSarifReport } = require("../lib/report");
 const { getBranchContext, discoverPullRequest, findPullRequestRepository } = require("../lib/pr-discovery");
 
 const {
   getProxyFetch,
   getGitHubToken,
   getRepoInfo,
+  getRepoRoot,
 } = require("../lib/github");
 
 const {
@@ -68,6 +71,7 @@ function parseArgs(args = process.argv.slice(2)) {
     replyMessage: null,
     bodyFile: null,
     json: false,
+    format: null,
     botsOnly: false,
     humansOnly: false,
     ignoredAuthors: [],
@@ -141,6 +145,12 @@ function parseArgs(args = process.argv.slice(2)) {
       case "-p":
         result.prNumber = positiveInteger(valueFor("--pr", "a PR number"), "--pr");
         break;
+      case "--format":
+        result.format = valueFor("--format", "markdown or sarif");
+        if (!["markdown", "sarif"].includes(result.format)) {
+          throw new Error("--format requires markdown or sarif");
+        }
+        break;
       case "--json":
       case "-j":
         result.json = true;
@@ -155,7 +165,7 @@ function parseArgs(args = process.argv.slice(2)) {
         break;
       case "--ignore-author": {
         const author = args[i + 1];
-        if (!author || !/^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\[bot\])?$/i.test(author)) {
+        if (!author || !LOGIN.test(author)) {
           throw new Error("--ignore-author requires a GitHub login (for example, github-actions[bot])");
         }
         result.ignoredAuthors.push(author.toLowerCase());
@@ -219,6 +229,9 @@ function parseArgs(args = process.argv.slice(2)) {
   } else if (positionals.length) {
     throw new Error(`Unexpected argument '${positionals[0]}'`);
   }
+  if (result.format && (result.command !== "list" || result.json || result.expanded)) {
+    throw new Error("--format is for listing comments and cannot be combined with --json or --expanded");
+  }
   if (result.resolve && result.command !== "reply") throw new Error("--resolve requires --reply");
   if (result.expect.length && result.command !== "wait-checks") throw new Error("--expect requires --wait-checks");
   if (result.command === "wait-checks") {
@@ -257,6 +270,7 @@ ${colors.bright}Options:${colors.reset}
   -d, --detail       Show full detail for a specific comment
   -p, --pr           Target specific PR number (auto-detects from branch)
   -j, --json         Output as JSON instead of formatted text
+      --format <markdown|sarif>  Export a filtered list of comments
   -b, --bots-only    Only show comments from bots
   -H, --humans-only  Only show comments from humans
       --ignore-author <login>  Exclude an author from listing/watching (repeatable)
@@ -503,6 +517,9 @@ async function main() {
   }
 
   prepareReply(options);
+  if (["list", "watch", "wait-checks"].includes(options.command)) {
+    applyProjectConfig(options, getRepoRoot() || process.cwd());
+  }
   const watching = options.command === "watch";
   const proxyFetch = createHttpClient(getProxyFetch(), {
     cache: watching || options.command === "wait-checks",
@@ -694,7 +711,13 @@ async function main() {
   const processed = processComments(rawData);
   const filtered = filterComments(processed, options);
 
-  console.log(formatOutput(filtered, options));
+  if (options.format === "markdown") {
+    console.log(formatMarkdownReport(filtered, prNumber));
+  } else if (options.format === "sarif") {
+    console.log(formatSarifReport(filtered, rawData.reviewComments));
+  } else {
+    console.log(formatOutput(filtered, options));
+  }
 
 }
 

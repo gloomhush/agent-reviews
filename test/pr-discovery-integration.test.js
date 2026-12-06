@@ -1,16 +1,17 @@
 import { describe, it, expect } from "vitest";
 import { createServer } from "node:http";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 
 const cli = resolve("bin/agent-reviews.js");
 
 describe("fork CLI integration", () => {
-  it.each(["list", "reply", "explicit", "explicit-remote", "explicit-non-origin", "explicit-fork", "push-url"])("routes %s to the upstream repository", async (mode) => {
+  it.each(["list", "reply", "explicit", "explicit-remote", "explicit-non-origin", "explicit-fork", "push-url", "markdown", "sarif"])("routes %s to the upstream repository", async (mode) => {
     const directory = mkdtempSync(join(tmpdir(), "agent-reviews-fork-"));
     const requests = [];
+    const exporting = mode === "markdown" || mode === "sarif";
     const server = createServer(async (req, res) => {
       let body = "";
       for await (const chunk of req) body += chunk;
@@ -28,6 +29,16 @@ describe("fork CLI integration", () => {
         result = { number: 123 };
       } else if (path === "/repos/organisation/project/pulls/123/comments/456/replies") {
         result = { id: 789, html_url: "https://github.com/organisation/project/pull/123#reply" };
+      } else if (exporting && path === "/graphql") {
+        result = { data: { repository: { pullRequest: { reviewThreads: {
+          nodes: [],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        } } } } };
+      } else if (exporting && path === "/repos/organisation/project/pulls/123/comments") {
+        result = [
+          { id: 456, user: { login: "reviewer" }, path: "src/example.js", line: 8, side: "RIGHT", body: "Review finding" },
+          { id: 457, user: { login: "ignored" }, path: "src/example.js", line: 9, side: "RIGHT", body: "Excluded finding" },
+        ];
       } else if (["/repos/organisation/project/pulls/123/comments", "/repos/organisation/project/pulls/123/reviews", "/repos/organisation/project/issues/123/comments"].includes(path)) {
         result = [];
       } else {
@@ -51,11 +62,17 @@ describe("fork CLI integration", () => {
         server.once("error", reject);
         server.listen(0, "127.0.0.1", done);
       });
-      const args = mode === "reply" ? ["--reply", "456", "Fixed", "--json"] : ["--json", ...(mode.startsWith("explicit") ? ["--pr", "123"] : [])];
+      const args = ["--json"];
+      if (mode === "reply") args.push("--reply", "456", "Fixed");
+      if (mode.startsWith("explicit")) args.push("--pr", "123");
+      if (exporting) {
+        args.splice(0, 1, "--format", mode);
+        writeFileSync(join(directory, ".agent-reviews.json"), '{"ignoreAuthors":["ignored"]}');
+      }
       const output = await new Promise((done, reject) => {
         const child = spawn(process.execPath, [cli, ...args], {
           cwd: directory,
-          env: { ...process.env, GITHUB_TOKEN: "test-token", GH_REPO: mode === "explicit" ? "organisation/project" : "", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, HTTPS_PROXY: "", https_proxy: "" },
+          env: { ...process.env, GITHUB_TOKEN: "test-token", GH_REPO: mode === "explicit" ? "organisation/project" : "", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_GRAPHQL_URL: "", HTTPS_PROXY: "", https_proxy: "" },
         });
         let stdout = "", stderr = "";
         child.stdout.on("data", (data) => stdout += data);
@@ -64,6 +81,21 @@ describe("fork CLI integration", () => {
         child.on("close", (status) => done({ status, stdout, stderr }));
       });
       expect(output.status, output.stderr).toBe(0);
+      if (exporting) {
+        if (mode === "markdown") {
+          expect(output.stdout).toContain("# Review comments for PR #123");
+          expect(output.stdout).toContain("Review finding");
+          expect(output.stdout).not.toContain("Excluded finding");
+        } else {
+          const { runs } = JSON.parse(output.stdout);
+          expect(runs[0].results).toHaveLength(1);
+          expect(runs[0].results[0].locations[0].physicalLocation).toEqual({
+            artifactLocation: { uri: "src/example.js" },
+            region: { startLine: 8 },
+          });
+        }
+        return;
+      }
       const data = JSON.parse(output.stdout);
       if (mode === "reply") {
         expect(data.replied).toBe(true);

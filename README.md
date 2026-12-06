@@ -73,6 +73,19 @@ GITHUB_API_URL=http://127.0.0.1:8080 agent-reviews
 
 GraphQL endpoint resolution: agent-reviews uses `${GITHUB_API_URL}/graphql` by default. For GitHub Enterprise Server, where REST lives under `/api/v3` and GraphQL under `/api/graphql` on the same origin, the trailing `/api/v3` is rewritten to `/api/graphql` automatically. Set `GITHUB_GRAPHQL_URL` directly if you need full control over the GraphQL endpoint.
 
+## Project configuration
+
+Set defaults in `.agent-reviews.json` at the Git repository root. Outside a checkout, the CLI looks in the current directory.
+
+```json
+{
+  "ignoreAuthors": ["github-actions[bot]"],
+  "expect": ["build"]
+}
+```
+
+`ignoreAuthors` filters authors in lists, watches and check reports. `expect` sets the required check names for `--wait-checks`. Passing `--ignore-author` or `--expect` replaces the corresponding list for that run.
+
 ## CLI Usage
 
 ```bash
@@ -129,7 +142,18 @@ Unknown options, unexpected arguments, and invalid numeric values fail before au
 | `--interval <sec>` | `-i` | Poll interval in seconds (default: 30, or 15 with `--wait-checks`) |
 | `--timeout <sec>` | | Inactivity timeout in seconds (default: 600); with `--wait-checks`, the total wait (default: 1800) |
 
-To hide workflow status comments, use `agent-reviews --ignore-author 'github-actions[bot]'`. Repeat the flag for multiple authors, including with `--watch`. Matching is case-insensitive and uses the full GitHub login, including `[bot]` when present. Excluded authors' top-level findings are hidden, but their replies remain visible as context in other authors' threads. Explicit `--detail` lookups and replies are unaffected. No authors are excluded by default.
+To hide workflow status comments, use `agent-reviews --ignore-author 'github-actions[bot]'`. Repeat the flag for multiple authors, including with `--watch`. Matching is case-insensitive and uses the full GitHub login, including `[bot]` when present. Excluded authors' top-level findings are hidden, but their replies remain visible as context in other authors' threads. Explicit `--detail` lookups and replies are unaffected. Without project configuration or an explicit flag, all authors are included.
+
+### Review exports
+
+Export the filtered comment list to a file from a UTF-8 shell:
+
+```bash
+agent-reviews --unanswered --format markdown > review.md
+agent-reviews --unresolved --format sarif > review.sarif
+```
+
+Markdown includes inline and PR-level comments and displays comment bodies as plain text. SARIF 2.1.0 includes only inline comments with a current line on the PR side of the diff. The export commands write to standard output.
 
 ## Agent Skills
 
