@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * agent-reviews — CLI for managing GitHub PR review comments
+ * agent-reviews - CLI for managing GitHub PR review comments
  *
  * List, filter, reply to, and watch PR review comments from the terminal.
  * Designed for both human use and as a tool for AI coding agents.
@@ -24,16 +24,20 @@
  */
 
 const fs = require("node:fs");
+const { applyProjectConfig, LOGIN } = require("../lib/config");
+const { formatMarkdownReport, formatSarifReport } = require("../lib/report");
 const { getBranchContext, discoverPullRequest, findPullRequestRepository } = require("../lib/pr-discovery");
 
 const {
   getProxyFetch,
   getGitHubToken,
   getRepoInfo,
+  getRepoRoot,
 } = require("../lib/github");
 
 const {
   fetchPRComments,
+  fetchCommentDetail,
   processComments,
   filterComments,
   replyToComment,
@@ -42,6 +46,8 @@ const {
 
 const {
   colors,
+  errorColors,
+  formatJson,
   formatComment,
   formatDetailedComment,
   formatOutput,
@@ -50,7 +56,7 @@ const {
 
 const { EXIT, fetchPullRequest, fetchCommitChecks, waitForChecks } = require("../lib/checks");
 
-const proxyFetch = getProxyFetch();
+const { createHttpClient } = require("../lib/http");
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -65,6 +71,7 @@ function parseArgs(args = process.argv.slice(2)) {
     replyMessage: null,
     bodyFile: null,
     json: false,
+    format: null,
     botsOnly: false,
     humansOnly: false,
     ignoredAuthors: [],
@@ -138,6 +145,12 @@ function parseArgs(args = process.argv.slice(2)) {
       case "-p":
         result.prNumber = positiveInteger(valueFor("--pr", "a PR number"), "--pr");
         break;
+      case "--format":
+        result.format = valueFor("--format", "markdown or sarif");
+        if (!["markdown", "sarif"].includes(result.format)) {
+          throw new Error("--format requires markdown or sarif");
+        }
+        break;
       case "--json":
       case "-j":
         result.json = true;
@@ -152,7 +165,7 @@ function parseArgs(args = process.argv.slice(2)) {
         break;
       case "--ignore-author": {
         const author = args[i + 1];
-        if (!author || !/^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\[bot\])?$/i.test(author)) {
+        if (!author || !LOGIN.test(author)) {
           throw new Error("--ignore-author requires a GitHub login (for example, github-actions[bot])");
         }
         result.ignoredAuthors.push(author.toLowerCase());
@@ -216,6 +229,9 @@ function parseArgs(args = process.argv.slice(2)) {
   } else if (positionals.length) {
     throw new Error(`Unexpected argument '${positionals[0]}'`);
   }
+  if (result.format && (result.command !== "list" || result.json || result.expanded)) {
+    throw new Error("--format is for listing comments and cannot be combined with --json or --expanded");
+  }
   if (result.resolve && result.command !== "reply") throw new Error("--resolve requires --reply");
   if (result.expect.length && result.command !== "wait-checks") throw new Error("--expect requires --wait-checks");
   if (result.command === "wait-checks") {
@@ -230,7 +246,7 @@ function parseArgs(args = process.argv.slice(2)) {
 
 function showHelp() {
   console.log(`
-${colors.bright}agent-reviews${colors.reset} — Manage PR review comments from the CLI
+${colors.bright}agent-reviews${colors.reset} - Manage PR review comments from the CLI
 
 Designed for both human use and as a tool for AI coding agents (Claude Code, etc.).
 
@@ -254,6 +270,7 @@ ${colors.bright}Options:${colors.reset}
   -d, --detail       Show full detail for a specific comment
   -p, --pr           Target specific PR number (auto-detects from branch)
   -j, --json         Output as JSON instead of formatted text
+      --format <markdown|sarif>  Export a filtered list of comments
   -b, --bots-only    Only show comments from bots
   -H, --humans-only  Only show comments from humans
       --ignore-author <login>  Exclude an author from listing/watching (repeatable)
@@ -277,6 +294,9 @@ ${colors.bright}Wait for Checks:${colors.reset}
   --timeout          Give up after N seconds (default: 1800)
   Exit codes: 0 all passed and no comment waits, 1 a check failed, an expected
   check never came or an inline comment waits, 2 conflict, 3 timeout, 4 no checks.
+
+${colors.bright}Errors:${colors.reset}
+  Any command that fails (bad arguments, no token, API or network error) exits 5.
 
 ${colors.bright}Examples:${colors.reset}
   agent-reviews                              # Show all comments
@@ -312,7 +332,8 @@ function sleep(seconds) {
 }
 
 async function watchForComments(context, options) {
-  const { owner, repo, prNumber, prUrl, token } = context;
+  const { owner, repo, prNumber, prUrl, token, proxyFetch } = context;
+  const log = (...args) => { if (!options.json) console.log(...args); };
   const seenIds = new Set();
   let lastActivityTime = Date.now();
   let pollCount = 0;
@@ -324,22 +345,22 @@ async function watchForComments(context, options) {
   }
   const filterDesc = getWatchFilterDesc();
 
-  console.log(
+  log(
     `\n${colors.bright}=== PR Comments Watch Mode ===${colors.reset}`
   );
-  console.log(`${colors.dim}PR #${prNumber}: ${prUrl}${colors.reset}`);
-  console.log(
+  log(`${colors.dim}PR #${prNumber}: ${prUrl}${colors.reset}`);
+  log(
     `${colors.dim}Polling every ${options.watchInterval}s, exit after ${options.watchTimeout}s of inactivity${colors.reset}`
   );
-  console.log(
+  log(
     `${colors.dim}Filters: ${filterDesc}, ${options.filter || "all comments"}${colors.reset}`
   );
-  console.log(
+  log(
     `${colors.dim}Started at ${formatTimestamp()}${colors.reset}\n`
   );
 
   // Initial fetch to populate seen IDs
-  const initialData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
+  const initialData = await fetchPRComments(owner, repo, prNumber, token, proxyFetch);
   const initialProcessed = processComments(initialData);
   const initialFiltered = filterComments(initialProcessed, options);
 
@@ -347,15 +368,15 @@ async function watchForComments(context, options) {
     seenIds.add(comment.id);
   }
 
-  console.log(
+  log(
     `${colors.dim}[${formatTimestamp()}] Initial state: ${initialFiltered.length} existing comments tracked${colors.reset}`
   );
 
   if (initialFiltered.length > 0) {
-    console.log(`\n${colors.yellow}=== EXISTING COMMENTS ===${colors.reset}`);
+    log(`\n${colors.yellow}=== EXISTING COMMENTS ===${colors.reset}`);
     for (const comment of initialFiltered) {
-      console.log(formatComment(comment));
-      console.log("");
+      log(formatComment(comment));
+      log("");
     }
   }
 
@@ -364,7 +385,7 @@ async function watchForComments(context, options) {
     await sleep(options.watchInterval);
     pollCount++;
 
-    const rawData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
+    const rawData = await fetchPRComments(owner, repo, prNumber, token, proxyFetch);
     const processed = processComments(rawData);
     const filtered = filterComments(processed, options);
 
@@ -375,21 +396,21 @@ async function watchForComments(context, options) {
         seenIds.add(comment.id);
       }
 
-      console.log(
+      log(
         `\n${colors.green}=== NEW COMMENTS DETECTED [${formatTimestamp()}] ===${colors.reset}`
       );
-      console.log(
+      log(
         `${colors.bright}Found ${newComments.length} new comment${newComments.length === 1 ? "" : "s"}${colors.reset}`
       );
 
       // Brief grace period to catch any stragglers from the same bot batch
-      console.log(
+      log(
         `${colors.dim}Waiting 5s for additional comments...${colors.reset}`
       );
       await sleep(5);
 
       // Re-fetch to catch any comments posted during the grace period
-      const graceData = await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch));
+      const graceData = await fetchPRComments(owner, repo, prNumber, token, proxyFetch);
       const graceProcessed = processComments(graceData);
       const graceFiltered = filterComments(graceProcessed, options);
       const lateComments = graceFiltered.filter((c) => !seenIds.has(c.id));
@@ -400,27 +421,31 @@ async function watchForComments(context, options) {
       }
 
       if (lateComments.length > 0) {
-        console.log(
+        log(
           `${colors.bright}Caught ${lateComments.length} additional comment${lateComments.length === 1 ? "" : "s"}${colors.reset}`
         );
       }
 
-      console.log("");
+      if (options.json) {
+        console.log(formatJson(newComments));
+        return;
+      }
+      log("");
       for (const comment of newComments) {
-        console.log(formatComment(comment));
-        console.log("");
+        log(formatComment(comment));
+        log("");
       }
 
       // JSON output for AI agent parsing
-      console.log(`${colors.dim}--- JSON for processing ---${colors.reset}`);
-      console.log(JSON.stringify(newComments, null, 2));
-      console.log(`${colors.dim}--- end JSON ---${colors.reset}`);
+      log(`${colors.dim}--- JSON for processing ---${colors.reset}`);
+      log(formatJson(newComments));
+      log(`${colors.dim}--- end JSON ---${colors.reset}`);
 
       // Exit immediately so the caller can process and restart if needed
-      console.log(
+      log(
         `\n${colors.green}=== WATCH: EXITING WITH NEW COMMENTS ===${colors.reset}`
       );
-      console.log(
+      log(
         `${colors.dim}Restart watcher after processing to catch further comments.${colors.reset}`
       );
       return;
@@ -428,21 +453,22 @@ async function watchForComments(context, options) {
       const inactiveSeconds = Math.round(
         (Date.now() - lastActivityTime) / 1000
       );
-      console.log(
+      log(
         `${colors.dim}[${formatTimestamp()}] Poll #${pollCount}: No new comments (${inactiveSeconds}s/${options.watchTimeout}s idle)${colors.reset}`
       );
 
       if (inactiveSeconds >= options.watchTimeout) {
-        console.log(`\n${colors.green}=== WATCH COMPLETE ===${colors.reset}`);
-        console.log(
+        log(`\n${colors.green}=== WATCH COMPLETE ===${colors.reset}`);
+        log(
           `${colors.dim}No new comments after ${options.watchTimeout}s of inactivity.${colors.reset}`
         );
-        console.log(
+        log(
           `${colors.dim}Total comments tracked: ${seenIds.size}${colors.reset}`
         );
-        console.log(
+        log(
           `${colors.dim}Exiting at ${formatTimestamp()}${colors.reset}`
         );
+        if (options.json) console.log(formatJson([]));
         return;
       }
     }
@@ -464,26 +490,15 @@ function prepareReply(options) {
       throw new Error("Provide either a message or --body-file, not both");
     }
     try {
-      options.replyMessage = fs.readFileSync(options.bodyFile, "utf8");
+      const bytes = fs.readFileSync(options.bodyFile);
+      const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8";
+      options.replyMessage = bytes.toString(encoding).replace(/^\uFEFF/, "");
     } catch (error) {
       throw new Error(`Cannot read body file '${options.bodyFile}': ${error.message}`);
     }
   }
   if (!options.replyMessage || !options.replyMessage.trim()) {
     throw new Error('--reply requires a non-empty message or --body-file <path>');
-  }
-}
-
-/** Retries a request through a short network drop (8 tries, 15 seconds apart); other errors fail at once. */
-async function retrying(fn, tries = 8, delay = 15) {
-  for (let i = 1; ; i++) {
-    try {
-      return await fn();
-    } catch (error) {
-      const network = error?.message === "fetch failed" || /ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN/.test(error?.cause?.code || "");
-      if (!network || i >= tries) throw error;
-      await sleep(delay);
-    }
   }
 }
 
@@ -502,27 +517,36 @@ async function main() {
   }
 
   prepareReply(options);
+  if (["list", "watch", "wait-checks"].includes(options.command)) {
+    applyProjectConfig(options, getRepoRoot() || process.cwd());
+  }
+  const watching = options.command === "watch";
+  const proxyFetch = createHttpClient(getProxyFetch(), {
+    cache: watching || options.command === "wait-checks",
+    attempts: watching ? 8 : 3,
+    networkDelay: watching ? 15000 : 1000,
+  });
 
   // Get GitHub token
   const token = getGitHubToken();
   if (!token) {
-    console.error(`${colors.red}Error: GitHub token not found${colors.reset}`);
+    console.error(`${errorColors.red}Error: GitHub token not found${errorColors.reset}`);
     console.error(
       "Set GITHUB_TOKEN env var, or authenticate with: gh auth login"
     );
-    process.exit(1);
+    process.exit(EXIT.error);
   }
 
   // Get repo info
   let repoInfo = options.prNumber || process.env.GH_REPO ? getRepoInfo() : null;
   if (!repoInfo && options.prNumber) {
     console.error(
-      `${colors.red}Error: Could not determine repository from git remote${colors.reset}`
+      `${errorColors.red}Error: Could not determine repository from git remote${errorColors.reset}`
     );
-    process.exit(1);
+    process.exit(EXIT.error);
   }
   if (options.prNumber && !process.env.GH_REPO) {
-    repoInfo = await retrying(() => findPullRequestRepository(repoInfo, options.prNumber, token, proxyFetch));
+    repoInfo = await findPullRequestRepository(repoInfo, options.prNumber, token, proxyFetch);
   }
 
   // Find PR
@@ -531,12 +555,12 @@ async function main() {
 
   if (!prNumber) {
     const context = getBranchContext();
-    const match = await retrying(() => discoverPullRequest(
+    const match = await discoverPullRequest(
       context,
       process.env.GH_REPO ? repoInfo : null,
       token,
       proxyFetch
-    ));
+    );
     if (!match) {
       throw new Error(`No open PR found for branch '${context.headBranch}'`);
     }
@@ -560,14 +584,14 @@ async function main() {
     );
 
     if (options.json) {
-      console.log(JSON.stringify(result, null, 2));
+      console.log(formatJson(result));
     } else if (result.skipped) {
       console.log(
-        `${colors.yellow}⊘ Skipped reply: ${result.reason}${colors.reset}`
+        `${colors.yellow}Skipped reply: ${result.reason}${colors.reset}`
       );
     } else {
       console.log(
-        `${colors.green}✓ Reply posted successfully${colors.reset}`
+        `${colors.green}Reply posted successfully${colors.reset}`
       );
       console.log(`  ${colors.dim}${result.html_url}${colors.reset}`);
     }
@@ -581,7 +605,7 @@ async function main() {
           repoInfo.owner,
           repoInfo.repo,
           prNumber,
-          options.replyTo,
+          result.in_reply_to_id ?? options.replyTo,
           token,
           proxyFetch
         );
@@ -589,7 +613,7 @@ async function main() {
         if (!options.json) {
           if (resolveResult.resolved) {
             console.log(
-              `${colors.green}✓ Thread resolved${colors.reset}`
+              `${colors.green}Thread resolved${colors.reset}`
             );
           } else if (resolveResult.alreadyResolved) {
             console.log(
@@ -603,7 +627,7 @@ async function main() {
         }
       } catch (error) {
         console.warn(
-          `${colors.yellow}Reply posted, but thread resolution failed: ${error.message}${colors.reset}`
+          `${errorColors.yellow}Reply posted, but thread resolution failed: ${error.message}${errorColors.reset}`
         );
       }
     }
@@ -615,31 +639,22 @@ async function main() {
   if (options.command === "detail") {
     if (!options.detail) {
       console.error(
-        `${colors.red}Error: --detail requires a comment ID${colors.reset}`
+        `${errorColors.red}Error: --detail requires a comment ID${errorColors.reset}`
       );
-      process.exit(1);
+      process.exit(EXIT.error);
     }
 
-    const rawData = await fetchPRComments(
-      repoInfo.owner,
-      repoInfo.repo,
-      prNumber,
-      token,
-      proxyFetch
-    );
-    const processed = processComments(rawData);
-    const targetId = Number(options.detail);
-    const comment = processed.find((c) => c.id === targetId);
+    const comment = await fetchCommentDetail(repoInfo.owner, repoInfo.repo, prNumber, Number(options.detail), token, proxyFetch);
 
     if (!comment) {
       console.error(
-        `${colors.red}Error: Comment ${options.detail} not found in PR #${prNumber}${colors.reset}`
+        `${errorColors.red}Error: Comment ${options.detail} not found in PR #${prNumber}${errorColors.reset}`
       );
-      process.exit(1);
+      process.exit(EXIT.error);
     }
 
     if (options.json) {
-      console.log(JSON.stringify(comment, null, 2));
+      console.log(formatJson(comment));
     } else {
       console.log(formatDetailedComment(comment));
     }
@@ -661,7 +676,7 @@ async function main() {
     );
     const filter = options.filter || "unanswered";
     const comments = filterComments(
-      processComments(await retrying(() => fetchPRComments(owner, repo, prNumber, token, proxyFetch))),
+      processComments(await fetchPRComments(owner, repo, prNumber, token, proxyFetch)),
       { ...options, filter }
     );
     // Only inline review comments can be answered in a thread; PR-level ones stay
@@ -678,7 +693,7 @@ async function main() {
   // Handle watch command
   if (options.command === "watch") {
     await watchForComments(
-      { owner: repoInfo.owner, repo: repoInfo.repo, prNumber, prUrl, token },
+      { owner: repoInfo.owner, repo: repoInfo.repo, prNumber, prUrl, token, proxyFetch },
       options
     );
     return;
@@ -696,13 +711,19 @@ async function main() {
   const processed = processComments(rawData);
   const filtered = filterComments(processed, options);
 
-  console.log(formatOutput(filtered, options));
+  if (options.format === "markdown") {
+    console.log(formatMarkdownReport(filtered, prNumber));
+  } else if (options.format === "sarif") {
+    console.log(formatSarifReport(filtered, rawData.reviewComments));
+  } else {
+    console.log(formatOutput(filtered, options));
+  }
 
 }
 
 if (require.main === module) main().catch((error) => {
-  console.error(`${colors.red}Error: ${error.message}${colors.reset}`);
-  process.exit(1);
+  console.error(`${errorColors.red}Error: ${error.message}${errorColors.reset}`);
+  process.exit(EXIT.error);
 });
 
 module.exports = { parseArgs, prepareReply };

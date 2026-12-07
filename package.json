@@ -30,6 +30,9 @@
   "scripts": {
     "install-skills": "node scripts/install-skills.js",
     "prepare": "node scripts/install-skills.js",
+    "generate-skills": "node scripts/generate-skills.js",
+    "check-skills": "node scripts/generate-skills.js --check",
+    "typecheck": "tsc",
     "test": "vitest run",
     "test:watch": "vitest"
   },
@@ -37,6 +40,8 @@
     "node": ">=18"
   },
   "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3",
     "vitest": "^5.0.0"
   }
 }

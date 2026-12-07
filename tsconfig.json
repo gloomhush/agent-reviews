@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "Node16",
+    "resolveJsonModule": true,
+    "types": ["node"]
+  },
+  "include": ["bin/**/*.js", "lib/**/*.js", "scripts/**/*.js"]
+}

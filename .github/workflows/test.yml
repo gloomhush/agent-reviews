@@ -1,0 +1,59 @@
+name: "Test"
+
+on:
+  push:
+    branches:
+      - "main"
+  pull_request:
+
+permissions:
+  contents: "read"
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - "ubuntu-latest"
+          - "windows-latest"
+          - "macos-latest"
+        node:
+          - "22"
+          - "24"
+    steps:
+      - uses: "actions/checkout@v4"
+      - uses: "actions/setup-node@v4"
+        with:
+          node-version: ${{ matrix.node }}
+          cache: "npm"
+      - run: "npm ci"
+      - run: "npm run typecheck"
+      - run: "npm run check-skills"
+      - run: "npm test"
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: node bin/agent-reviews.js --help
+      - run: "npm pack --dry-run"
+
+  runtime:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - "ubuntu-latest"
+          - "windows-latest"
+          - "macos-15-intel"
+        node:
+          - "18"
+          - "20"
+    steps:
+      - uses: "actions/checkout@v4"
+      - uses: "actions/setup-node@v4"
+        with:
+          node-version: ${{ matrix.node }}
+      - run: "node bin/agent-reviews.js --version"
+      - run: "node bin/agent-reviews.js --help"
+      - run: "node scripts/install-skills.js"

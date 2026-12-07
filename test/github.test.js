@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { createServer } from "node:http";
+import { spawn, spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import {
   parseHeaderMap,
   parseLastHeaderBlock,
@@ -113,6 +116,55 @@ describe("parseLastHeaderBlock", () => {
 });
 
 // ---------------------------------------------------------------------------
+// createCurlFetch
+// ---------------------------------------------------------------------------
+
+const hasCurl = spawnSync("curl", ["--version"], { stdio: "ignore" }).status === 0;
+
+describe.skipIf(!hasCurl)("createCurlFetch", () => {
+  it("sends headers on stdin and a long body from a file", async () => {
+    const requests = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push({ method: req.method, headers: req.headers, body });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ id: 1 }));
+    });
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const script = `
+      const { createCurlFetch } = require(${JSON.stringify(resolve("lib/github.js"))});
+      createCurlFetch()(process.argv[1], {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-token", "User-Agent": 'agent "reviews"' },
+        body: JSON.stringify({ body: "x".repeat(100000) }),
+      }).then(async (r) => console.log(JSON.stringify({ status: r.status, data: await r.json() })));
+    `;
+    try {
+      const output = await new Promise((done, reject) => {
+        const child = spawn(process.execPath, ["-e", script, `http://127.0.0.1:${server.address().port}/x`], {
+          env: { ...process.env, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
+        });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", (data) => stdout += data);
+        child.stderr.on("data", (data) => stderr += data);
+        child.on("error", reject);
+        child.on("close", (status) => done({ status, stdout, stderr }));
+      });
+      expect(output.status, output.stderr).toBe(0);
+      expect(JSON.parse(output.stdout)).toEqual({ status: 200, data: { id: 1 } });
+      expect(requests).toHaveLength(1);
+      expect(requests[0].method).toBe("POST");
+      expect(requests[0].headers.authorization).toBe("Bearer secret-token");
+      expect(requests[0].headers["user-agent"]).toBe('agent "reviews"');
+      expect(JSON.parse(requests[0].body).body).toBe("x".repeat(100000));
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // getGitHubToken (env var resolution)
 // ---------------------------------------------------------------------------
 
@@ -169,11 +221,20 @@ describe("parseEnvToken", () => {
     expect(parseEnvToken('GITHUB_TOKEN="ghp_quoted"\n')).toBe("ghp_quoted");
     expect(parseEnvToken("export GITHUB_TOKEN='ghp_export'\n")).toBe("ghp_export");
     expect(parseEnvToken("GITHUB_TOKEN = ghp_spaced \n")).toBe("ghp_spaced");
+    expect(parseEnvToken('  export  GITHUB_TOKEN="ghp_crlf"\r\n')).toBe("ghp_crlf");
+  });
+
+  it("ignores trailing comments and commented-out lines", () => {
+    expect(parseEnvToken("GITHUB_TOKEN=ghp_inline # personal token\n")).toBe("ghp_inline");
+    expect(parseEnvToken("GITHUB_TOKEN='ghp_quoted' # personal token\r\n")).toBe("ghp_quoted");
+    expect(parseEnvToken("# GITHUB_TOKEN=ghp_old\nGITHUB_TOKEN=ghp_new\n")).toBe("ghp_new");
   });
 
   it("returns null when the token is missing or empty", () => {
     expect(parseEnvToken("GH_TOKEN=abc\n")).toBe(null);
     expect(parseEnvToken("GITHUB_TOKEN=\n")).toBe(null);
+    expect(parseEnvToken("GITHUB_TOKEN=\r\nOTHER=1\r\n")).toBe(null);
+    expect(parseEnvToken("GITHUB_TOKEN= # unset\n")).toBe(null);
     expect(parseEnvToken("MY_GITHUB_TOKEN=abc\n")).toBe(null);
   });
 });

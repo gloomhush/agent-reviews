@@ -20,32 +20,40 @@ const LOCAL_CLI = path.join(ROOT, "bin", "agent-reviews.js");
 
 const SKILL_DIRS = ["resolve-reviews", "resolve-agent-reviews", "resolve-human-reviews"];
 
-fs.mkdirSync(DEST, { recursive: true });
-
-for (const name of SKILL_DIRS) {
-  const skillDest = path.join(DEST, name);
-  fs.mkdirSync(skillDest, { recursive: true });
-
-  let content = fs.readFileSync(path.join(SRC, name, "SKILL.md"), "utf8");
+function patchSkill(content, cliPath) {
+  // Forward slashes survive bash on Windows; quotes keep paths with spaces in one argument
+  const command = `node "${cliPath.replace(/\\/g, "/").replace(/["$`]/g, "\\$&")}"`;
 
   // Patch all package runner references to use local CLI binary
-  content = content.replaceAll("npx agent-reviews", `node ${LOCAL_CLI}`);
-  content = content.replaceAll("pnpm dlx agent-reviews", `node ${LOCAL_CLI}`);
-  content = content.replaceAll("yarn dlx agent-reviews", `node ${LOCAL_CLI}`);
-  content = content.replaceAll("bunx agent-reviews", `node ${LOCAL_CLI}`);
+  content = content.replace(/(?:npx|pnpm dlx|yarn dlx|bunx) agent-reviews(?:@[\w.+-]+)?/g, () => command);
 
   // Deduplicate allowed-tools after patching (all runners become the same)
   content = content.replace(
     /^(allowed-tools:).*$/m,
-    `$1 Bash(node ${LOCAL_CLI} *) Bash(git config --global --get *) Bash(git add *) Bash(git commit *) Bash(git push)`
+    () => `allowed-tools: Bash(${command} *) Bash(git config --global --get *) Bash(git add *) Bash(git commit -m *) Bash(git push)`
   );
 
   // Remove the package manager substitution note (irrelevant in local dev)
-  content = content.replace(
-    /All commands below use [^\n]*\. If the project uses a different package manager[^\n]*\. Honor the user's package manager preference throughout\.\n\n/,
+  return content.replace(
+    /All commands below use [^\r\n]*\. If the project uses a different package manager[^\r\n]*\. Honor the user's package manager preference throughout\.\r?\n\r?\n/,
     ""
   );
-
-  fs.writeFileSync(path.join(skillDest, "SKILL.md"), content);
-  console.log(`Installed ${name} -> .claude/skills/${name}/ (patched for local dev)`);
 }
+
+function installSkills() {
+  fs.mkdirSync(DEST, { recursive: true });
+
+  for (const name of SKILL_DIRS) {
+    const skillDest = path.join(DEST, name);
+    fs.mkdirSync(skillDest, { recursive: true });
+
+    const content = patchSkill(fs.readFileSync(path.join(SRC, name, "SKILL.md"), "utf8"), LOCAL_CLI);
+
+    fs.writeFileSync(path.join(skillDest, "SKILL.md"), content);
+    console.log(`Installed ${name} -> .claude/skills/${name}/ (patched for local dev)`);
+  }
+}
+
+if (require.main === module) installSkills();
+
+module.exports = { patchSkill };

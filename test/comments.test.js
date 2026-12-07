@@ -1,10 +1,12 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   cleanBody,
   isBot,
   isMetaComment,
   processComments,
   filterComments,
+  fetchCommentDetail,
+  fetchPRComments,
 } from "../lib/comments.js";
 
 // ---------------------------------------------------------------------------
@@ -591,6 +593,36 @@ describe("processComments", () => {
     expect(byId.get(2)).toMatchObject({ isBot: false, authorAssociation: "MEMBER" });
   });
 
+  it("keeps the author association on issue comments and reviews", () => {
+    const data = {
+      reviewComments: [],
+      issueComments: [
+        { id: 20, user: { login: "outsider", type: "User" }, author_association: "FIRST_TIMER", body: "Please run this", created_at: "2025-01-02T00:00:00Z", html_url: "https://github.com/org/repo/pull/1#issuecomment-20" },
+      ],
+      reviews: [
+        { id: 30, user: { login: "maintainer", type: "User" }, author_association: "OWNER", body: "Needs a test", state: "COMMENTED", submitted_at: "2025-01-01T00:00:00Z", html_url: "https://github.com/org/repo/pull/1#pullrequestreview-30" },
+        { id: 31, user: { login: "talbot", type: "User" }, body: "Looks good", state: "COMMENTED", submitted_at: "2025-01-01T00:00:00Z", html_url: "https://github.com/org/repo/pull/1#pullrequestreview-31" },
+      ],
+    };
+
+    const byId = new Map(processComments(data).map((c) => [c.id, c]));
+    expect(byId.get(20)).toMatchObject({ isBot: false, authorAssociation: "FIRST_TIMER" });
+    expect(byId.get(30)).toMatchObject({ isBot: false, authorAssociation: "OWNER" });
+    expect(byId.get(31)).toMatchObject({ isBot: false, authorAssociation: null });
+  });
+
+  it("drops review bodies from accounts the API marks as Bot", () => {
+    const data = {
+      reviewComments: [],
+      issueComments: [],
+      reviews: [
+        { id: 40, user: { login: "review-app", type: "Bot" }, body: "Summary", state: "COMMENTED", submitted_at: "2025-01-01T00:00:00Z", html_url: "https://github.com/org/repo/pull/1#pullrequestreview-40" },
+      ],
+    };
+
+    expect(processComments(data)).toHaveLength(0);
+  });
+
   it("sorts comments newest first", () => {
     const data = {
       reviewComments: [
@@ -722,9 +754,8 @@ describe("filterComments", () => {
 
   it("filters unresolved", () => {
     const result = filterComments(comments, { filter: "unresolved" });
-    expect(result).toHaveLength(1);
-    expect(result[0].isResolved).toBe(false);
-    expect(result[0].hasHumanReply).toBe(false);
+    expect(result).toHaveLength(2);
+    expect(result.every((comment) => !comment.isResolved)).toBe(true);
   });
 
   it("filters unanswered", () => {
@@ -748,8 +779,8 @@ describe("filterComments", () => {
       humansOnly: true,
       filter: "unresolved",
     });
-    // The one human comment has hasHumanReply=true so it's "resolved"
-    expect(result).toHaveLength(0);
+    expect(result).toHaveLength(1);
+    expect(result[0].hasHumanReply).toBe(true);
   });
 
   it("returns all when no filters", () => {
@@ -763,6 +794,8 @@ describe("filterComments", () => {
 // ---------------------------------------------------------------------------
 
 describe("GITHUB_API_URL override", () => {
+  beforeEach(() => vi.stubEnv("GITHUB_GRAPHQL_URL", undefined));
+  afterEach(() => vi.unstubAllEnvs());
   afterEach(() => {
     delete process.env.GITHUB_API_URL;
     vi.resetModules();
@@ -1078,5 +1111,51 @@ describe("resumed review sessions", () => {
     const original = processComments(raw).find((c) => c.id === 100);
     expect(original.hasAnyReply).toBe(true);
     expect(original.replies[0].body).toBe("Won't fix: intentional behavior");
+  });
+});
+
+describe("GitHub thread state", () => {
+  const finding = { id: 21, body: "Open with reply", user: { login: "reviewer" } };
+  const reply = { id: 22, in_reply_to_id: 21, body: "Acknowledged", user: { login: "author" } };
+  const resolved = { id: 23, body: "Resolved", user: { login: "reviewer" } };
+  const page = (id, isResolved, endCursor = null) => ({
+    data: { repository: { pullRequest: { reviewThreads: {
+      nodes: [{ id: `thread-${id}`, isResolved, comments: { nodes: [{ databaseId: id }] } }],
+      pageInfo: { hasNextPage: endCursor !== null, endCursor },
+    } } } },
+  });
+
+  it("combines paginated GraphQL resolution with REST comments and replies", async () => {
+    const fetch = vi.fn(async (url, options) => {
+      const data = url.endsWith("/graphql")
+        ? JSON.parse(options.body).variables.cursor === null
+          ? page(21, false, "next")
+          : page(23, true)
+        : url.includes("/pulls/1/comments?")
+          ? [finding, reply, resolved]
+          : [];
+      return new Response(JSON.stringify(data));
+    });
+    const comments = processComments(await fetchPRComments("o", "r", 1, "token", fetch));
+
+    expect(comments).toMatchObject([
+      { id: 21, isResolved: false, hasHumanReply: true },
+      { id: 23, isResolved: true, hasAnyReply: false },
+    ]);
+    expect(filterComments(comments, { filter: "unresolved" }).map(({ id }) => id)).toEqual([21]);
+    expect(filterComments(comments, { filter: "unanswered" })).toEqual([]);
+    const queries = fetch.mock.calls.filter(([url]) => url.endsWith("/graphql"));
+    expect(queries.map(([, options]) => JSON.parse(options.body).variables.cursor)).toEqual([null, "next"]);
+  });
+
+  it("fetches inline detail without listing issue comments or review summaries", async () => {
+    const fetch = vi.fn(async (url) => new Response(JSON.stringify(
+      url.endsWith("/graphql") ? page(21, true, "unused") : [finding, reply],
+    )));
+    expect(await fetchCommentDetail("o", "r", 1, 21, "token", fetch))
+      .toMatchObject({ id: 21, isResolved: true, replies: [{ id: 22 }] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][0]).toContain("/pulls/1/comments?");
+    expect(fetch.mock.calls[1][0]).toMatch(/\/graphql$/);
   });
 });
